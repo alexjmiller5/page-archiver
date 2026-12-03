@@ -14,7 +14,7 @@ from page_archiver.client import HubClient, HubError
 from page_archiver.retrieval import retrieve
 from page_archiver.runner import Runner, retry_hub
 from page_archiver.capture import capture
-from page_archiver.config import Settings
+from page_archiver.config import Settings, save_adopted_settings
 from page_archiver.state import Store
 from page_archiver.discovery import STATUSES, coverage, list_captures
 
@@ -60,6 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("watch", help="Run outbound intake and one capture worker")
     commands.add_parser("run-once", help="Accept available events and process one queued capture")
     commands.add_parser("backfill", help="Queue current URLs from subscription-selected columns")
+    commands.add_parser(
+        "adopt-config", help="Save non-secret settings for an existing bound runner"
+    )
     commands.add_parser(
         "move-hub",
         help="Rebind local work to the configured hub URL after the same hub moved hostnames",
@@ -109,7 +112,22 @@ def execute(args) -> int:
 
 
 async def hub_command(args, settings):
-    async with HubClient(settings) as hub:
+    client = HubClient(settings)
+    if args.command == "adopt-config":
+        Store.require_consumer_binding(
+            settings.state_dir,
+            settings.hub_url,
+            settings.subscription_id,
+            settings.capture_table,
+            settings.artifact_prefix,
+        )
+    async with client as hub:
+        if args.command == "adopt-config":
+            await hub.session()
+            if (await hub.subscription())["state"] == "retired":
+                raise HubError("subscription_retired", fatal=True)
+            await hub.rows(settings.capture_table, ["id"], limit=1)
+            return {"config": str(save_adopted_settings(settings))}
         if args.command in {"list", "search", "coverage"}:
             await hub.session()
             if args.command == "coverage":

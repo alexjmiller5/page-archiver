@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -78,6 +78,18 @@ def encoded(value) -> str:
 
 
 class Store:
+    @staticmethod
+    def require_consumer_binding(directory: Path, hub_url, subscription_id, capture_table, prefix):
+        """Check the existing identity without initializing or migrating its queue."""
+        uri = (directory / "inbox.sqlite3").as_uri() + "?mode=ro"
+        identity = encoded([hub_url, subscription_id, capture_table, prefix])
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            previous = db.execute(
+                "SELECT configuration FROM consumer_identity WHERE id=1"
+            ).fetchone()
+            if previous != (identity,):
+                raise ValueError("consumer_configuration_changed")
+
     def __init__(self, directory: Path):
         self.directory = directory
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)

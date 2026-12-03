@@ -29,7 +29,8 @@ status without successful artifact paths. Existing captures are never replaced.
 
 Settings load from `$XDG_CONFIG_HOME/page-archiver/config.json` (default
 `~/.config/page-archiver/config.json`). Environment variables beginning with
-`PAGE_ARCHIVER_` override that file. For example:
+`PAGE_ARCHIVER_` override that file. A previously adopted configuration in
+`adopted.json` supplies settings absent from both sources. For example:
 
 ```json
 {
@@ -72,6 +73,7 @@ page-archiver status
 page-archiver run-once
 page-archiver retry <capture-id>
 page-archiver retrieve <attempt-id> --output ./retained-page
+page-archiver adopt-config
 page-archiver move-hub
 ```
 
@@ -91,6 +93,20 @@ Local work is bound to its hub URL, subscription, table and prefix; a changed
 setting stops the service with `local_state_conflict`. When the same hub moves to a
 new URL, configure it and run `move-hub` once: it confirms the subscription answers
 there with this credential, then rebinds only the URL.
+
+Run `adopt-config` with the existing runner's configuration and credential
+supplier. It checks the local binding, reads the hub's grant and subscription
+details, and verifies that the capture table answers. It writes a private
+`adopted.json` beside `config.json`. The snapshot excludes the token and
+credential command. Keep supplying the credential through the original secure
+configuration. An identical second adoption is safe. A conflicting snapshot
+causes a configuration error.
+
+For a managed rollout, retain the previous package and configuration. Once
+the snapshot has been verified, remove the duplicated settings from the
+managed configuration and restart the service. Verify that it resumes the
+existing subscription and local work. Restoring the previous package and
+managed settings uses the same queue and cursor.
 
 The Home Manager module owns the service definition:
 

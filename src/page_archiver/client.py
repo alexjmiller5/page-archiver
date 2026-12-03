@@ -215,10 +215,12 @@ class HubClient:
             raise HubError("invalid_acknowledgment", fatal=True)
         return seq
 
-    async def rows(self, table: str, columns: list[str], *, where=None, after=None) -> dict:
+    async def rows(
+        self, table: str, columns: list[str], *, where=None, after=None, limit=100
+    ) -> dict:
         if not identifier(table) or not columns or not all(identifier(c) for c in columns):
             raise HubError("invalid_row_request", fatal=True)
-        request = {"table": table, "columns": columns, "limit": 100}
+        request = {"table": table, "columns": columns, "limit": limit}
         if where is not None:
             request["where"] = where
         if after is not None:
@@ -226,7 +228,7 @@ class HubClient:
         _, _, body = await self.request("POST", "/v1/rows/pull", json=request)
         if (
             not isinstance(body.get("rows"), list)
-            or len(body["rows"]) > 100
+            or len(body["rows"]) > limit
             or not all(isinstance(row, dict) for row in body["rows"])
             or (body.get("next_cursor") is not None and not isinstance(body["next_cursor"], str))
         ):

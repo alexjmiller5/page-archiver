@@ -1,9 +1,11 @@
 """Portable, side-effect-free runtime configuration."""
 
+import json
 import os
 import re
 import sys
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator
@@ -14,6 +16,10 @@ def default_state_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/page-archiver"
     return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "page-archiver"
+
+
+def config_directory() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "page-archiver"
 
 
 class Settings(BaseSettings):
@@ -40,14 +46,12 @@ class Settings(BaseSettings):
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        path = (
-            Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-            / "page-archiver/config.json"
-        )
+        directory = config_directory()
         return (
             init_settings,
             env_settings,
-            JsonConfigSettingsSource(settings_cls, json_file=path),
+            JsonConfigSettingsSource(settings_cls, json_file=directory / "config.json"),
+            JsonConfigSettingsSource(settings_cls, json_file=directory / "adopted.json"),
             file_secret_settings,
         )
 
@@ -103,3 +107,26 @@ class Settings(BaseSettings):
         ):
             raise ValueError("artifact_prefix must be a canonical key prefix ending in slash")
         return value
+
+
+def save_adopted_settings(settings: Settings) -> Path:
+    path = config_directory() / "adopted.json"
+    values = settings.model_dump(mode="json", exclude={"hub_token", "credential_command"})
+    data = (json.dumps(values, indent=2, sort_keys=True) + "\n").encode()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # A no-replace publication preserves a previous adoption, including on a race.
+    with NamedTemporaryFile(dir=path.parent, prefix=".adopted-", delete_on_close=False) as draft:
+        draft.write(data)
+        draft.flush()
+        os.fsync(draft.fileno())
+        try:
+            os.link(draft.name, path)
+        except FileExistsError:
+            if path.is_symlink() or path.read_bytes() != data:
+                raise ValueError("adopted_configuration_changed") from None
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    return path

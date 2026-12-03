@@ -28,6 +28,9 @@ subscription and file APIs with an independently revocable consumer credential.
 It owns retained captures and metadata. Removal of this consumer preserves retained
 archives. No backing storage bindings, platform tokens or another app's credentials.
 A browser profile never receives hub auth or stored user cookies.
+`adopt-config` checks the already bound local queue and the hub's read-only
+configuration surfaces, then publishes a private fallback for non-secret settings.
+The original secure credential supplier and managed configuration keep their priority.
 
 ## Packaging and installation
 
