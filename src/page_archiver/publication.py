@@ -2,10 +2,12 @@
 
 import hashlib
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
-from .capture import Outcome, partial_warning
+from .capture import Outcome, capture, partial_warning
 from .client import HubError
 from .config import Settings
 from .state import encoded
@@ -172,3 +174,30 @@ async def publish_attempt(
             raise HubError("metadata_unavailable")
         raise HubError("metadata_rejected", fatal=True)
     return row
+
+
+async def publish_manual(hub, settings: Settings, url: str, attach: int | None = None) -> dict:
+    """Capture one requested URL and register it. No source row or subscription exists,
+    so documented sentinels name the request itself. Failures go to the caller only."""
+    capture_id, attempt_id = str(uuid4()), str(uuid4())
+    attempt = {"id": attempt_id, "started_at": datetime.now(UTC).isoformat()}
+    directory = settings.state_dir / "spool" / attempt_id
+    # The renderer receives no hub client or credential, even through config.
+    capture_settings = settings.model_copy(update={"hub_token": None, "credential_command": None})
+    try:
+        outcome = await capture(url, directory, capture_settings, attach=attach)
+        report = outcome.model_dump(exclude={"html", "png"})
+        if outcome.captured_at is None:
+            return report
+        job = {
+            "capture_id": capture_id,
+            "event_id": capture_id,
+            "subscription_id": "manual",
+            "source": {"table": "manual", "row_id": capture_id, "after_revision": {}},
+            "source_column": "fresh_browser" if attach is None else "attached_session",
+            "url": url,
+        }
+        row = await publish_attempt(hub, settings, job, attempt, outcome)
+        return {"id": row["id"], "source_url": url, "warning": row["failure_detail"], **report}
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

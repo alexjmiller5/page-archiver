@@ -8,7 +8,7 @@ import pytest
 from page_archiver.capture import Artifact, Outcome
 from page_archiver.client import HubError
 from page_archiver.config import Settings
-from page_archiver.publication import publish_attempt
+from page_archiver.publication import publish_attempt, publish_manual
 
 
 class FakeHub:
@@ -260,3 +260,41 @@ def test_partial_capture_publishes_verified_artifacts_and_warning_idempotently(
         assert len(hub.uploads) == 2
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("attach,column", [(None, "fresh_browser"), (9222, "attached_session")])
+def test_manual_capture_registers_sentinels_and_clears_staging(
+    tmp_path, monkeypatch, attach, column
+):
+    settings, _, _ = context(tmp_path)
+
+    async def capture(url, directory, given, attach=None):
+        assert given.credential_command is None and given.hub_token is None
+        return staged(directory)
+
+    monkeypatch.setattr("page_archiver.publication.capture", capture)
+    settings.credential_command = ["secret-reader"]
+    hub = FakeHub()
+    url = "https://example.test/record"
+    result = asyncio.run(publish_manual(hub, settings, url, attach))
+    (row,) = hub.metadata.values()
+    assert result["id"] == row["id"] and result["status"] == "succeeded"
+    assert row["source_table"] == row["subscription_id"] == "manual"
+    assert row["source_column"] == column and row["source_url"] == url
+    assert row["event_id"] == row["source_row_id"] == row["capture_id"] != row["id"]
+    assert json.loads(row["observed_source_revision"]) == {}
+    assert len(hub.files) == 2 and row["html_key"].startswith("captures/")
+    assert not list((tmp_path / "spool").iterdir())
+
+
+def test_manual_capture_failure_registers_nothing(tmp_path, monkeypatch):
+    settings, _, _ = context(tmp_path)
+
+    async def capture(*args, **kwargs):
+        return Outcome(status="login_required", session="attached")
+
+    monkeypatch.setattr("page_archiver.publication.capture", capture)
+    hub = FakeHub()
+    result = asyncio.run(publish_manual(hub, settings, "https://example.test/", 9222))
+    assert result["status"] == "login_required" and "id" not in result
+    assert not hub.metadata and not hub.files

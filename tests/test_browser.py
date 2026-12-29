@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from playwright.async_api import BrowserType, async_playwright
 
-from page_archiver.capture import browser_executable, capture
+from page_archiver.capture import browser_executable, capture, session_cookies
 from page_archiver.config import Settings
 from page_archiver.network import public_addresses
 
@@ -34,6 +34,7 @@ async def fixture_server(
     data_delay=0,
     resource_delay=0,
     require_identification=False,
+    require_cookie=None,
 ):
     requests = []
 
@@ -63,6 +64,11 @@ async def fixture_server(
             response_status = status if path == "/" else resource_status
             if require_identification and path == "/image.svg" and b"PageArchiver/" not in raw:
                 response_status = 403
+            if require_cookie and require_cookie not in raw:
+                if path == "/":
+                    body = "<title>Sign in</title><p>Please sign in</p><input type=password>"
+                else:
+                    response_status = 403
             data = body.encode()
             writer.write(
                 f"HTTP/1.1 {response_status} Fixture\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
@@ -867,3 +873,103 @@ def test_dismisses_dialog_that_appears_during_serialization(tmp_path, monkeypatc
         assert "Continue to site" not in Path(result.html.path).read_text()
 
     asyncio.run(scenario())
+
+
+@asynccontextmanager
+async def signed_in_browser(tmp_path, url):
+    """A stand-in for a person's running browser: own profile, debugging port, open tab."""
+    async with async_playwright() as driver:
+        context = await driver.chromium.launch_persistent_context(
+            tmp_path / "profile",
+            executable_path=CHROME,
+            args=[
+                "--remote-debugging-port=0",
+                "--host-resolver-rules=MAP fixture.example 127.0.0.1",
+            ],
+        )
+        try:
+            await context.add_cookies([{"name": "member", "value": "fixture", "url": url}])
+            port = int((tmp_path / "profile/DevToolsActivePort").read_text().split()[0])
+            yield context, port
+        finally:
+            await context.close()
+
+
+def test_attached_capture_uses_the_session_and_leaves_the_browser_alone(tmp_path, monkeypatch):
+    async def scenario():
+        page = """<!doctype html><title>Member record</title><h1>Member record</h1>
+            <p>Private family record</p><img src="/image.svg">
+            <div id="onetrust-banner-sdk">Cookies?</div>
+            <script>window.OneTrust = {RejectAll() { document.cookie = "consent=rejected" }}</script>"""
+        settings = Settings(browser_executable="/nonexistent", capture_timeout=60)
+        async with (
+            fixture_server(monkeypatch, page, require_cookie=b"member=fixture") as (url, requests),
+            signed_in_browser(tmp_path, url) as (context, port),
+        ):
+            other = context.pages[0]
+            await other.set_content("<h1>Someone else</h1>")
+            dialogs = []
+            context.on("dialog", lambda dialog: dialogs.append(dialog))
+            before = await context.cookies()
+            running = asyncio.create_task(capture(url, tmp_path / "result", settings, attach=port))
+            while not requests:
+                await asyncio.sleep(0.05)
+            answer = asyncio.create_task(other.evaluate("confirm('Keep going?')"))
+            result = await running
+            assert dialogs and not answer.done(), "another page's dialog was answered"
+            await dialogs[0].accept()
+            assert await answer is True
+            assert context.pages == [other]
+            assert await other.inner_text("h1") == "Someone else"
+            assert await context.cookies() == before
+        assert result.status == "succeeded", result
+        assert result.session == "attached"
+        html = Path(result.html.path).read_text()
+        assert "Private family record" in html and "data:image/svg+xml" in html
+        assert "<script" not in html and "member=fixture" not in html
+        assert "attached" in (tmp_path / "result/capture.json").read_text()
+        assert "fixture" not in (tmp_path / "result/capture.json").read_text().replace(
+            "fixture.example", ""
+        )
+        width, _ = struct.unpack(">II", Path(result.png.path).read_bytes()[16:24])
+        assert width == 1440
+
+    asyncio.run(scenario())
+
+
+def test_attached_capture_of_a_signed_out_page_retains_nothing(tmp_path, monkeypatch):
+    async def scenario():
+        async with (
+            fixture_server(monkeypatch, "unused", require_cookie=b"other=1") as (url, _),
+            signed_in_browser(tmp_path, url) as (context, port),
+        ):
+            result = await capture(url, tmp_path / "result", Settings(), attach=port)
+            assert len(context.pages) == 1
+        assert result.status == "login_required" and result.session == "attached"
+        assert not (tmp_path / "result").exists()
+
+    asyncio.run(scenario())
+
+
+def test_attach_without_a_browser_reports_unavailable(tmp_path):
+    result = asyncio.run(capture("https://example.com/", tmp_path / "result", Settings(), attach=1))
+    assert result.status == "browser_unavailable"
+
+
+def test_session_cookies_follow_same_site_rules():
+    def cookie(name, domain, same_site):
+        return {"name": name, "value": "1", "domain": domain, "sameSite": same_site}
+
+    class Page:
+        url = "https://www.example.test/record"
+
+        class context:
+            async def cookies(target):
+                return [
+                    cookie("shared", ".example.test", "Lax"),
+                    cookie("embed", ".cdn.test", "None"),
+                    cookie("foreign", ".cdn.test", "Lax"),
+                    cookie("lookalike", "ample.test", "Strict"),
+                ]
+
+    assert asyncio.run(session_cookies(Page, "https://x.test/")) == "shared=1; embed=1"

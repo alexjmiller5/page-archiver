@@ -1,6 +1,6 @@
 # Page Archiver
 
-Capture a public web page as self-contained HTML and a full-page PNG, with a
+Capture a web page as self-contained HTML and a full-page PNG, with a
 manifest containing MIME types, byte counts and SHA-256 checksums. No analytics.
 
 The CLI supports individual captures and a durable outbound Soma subscription
@@ -19,11 +19,46 @@ page-archiver status
 Linux packages supply Chromium. On macOS, install Chrome through your system's
 package configuration, or set `PAGE_ARCHIVER_BROWSER_EXECUTABLE` to an installed
 Chromium-compatible executable. Each capture launches a disposable, logged-out
-browser. It does not attach to an existing browser or need account enrollment.
+browser unless you pass `--attach`.
 
 The output directory must not exist. On success it contains `page.html`,
 `page.png` and `capture.json`. Failures return a nonzero exit code and a JSON
 status without successful artifact paths. Existing captures are never replaced.
+
+Without `--output`, a manual capture is published to the configured hub instead
+(see [Background operation](#background-operation) for its settings and credential).
+The JSON result's `id` is the attempt ID for `retrieve` and for citing the capture.
+Only retained captures are registered; a failure is reported to the caller alone.
+Run the command again to recapture: `retry` applies to subscription captures.
+
+```sh
+page-archiver capture https://example.com/
+page-archiver list --source-table manual
+```
+
+### Pages that need a sign-in
+
+Sign in yourself in a Chromium browser that was started with a remote debugging
+port, then name that local port:
+
+```sh
+page-archiver capture https://example.com/members/record --attach 9222
+```
+
+The capture opens its own background window in that browser, saves the page as
+you see it, and closes the window. Other pages, dialogs and consent choices are
+left alone, so a cookie banner stays in the saved page. No password or cookie is
+stored: cookies are read in memory to fetch the page's images and styles, and go
+only to destinations that browser would send them to. The browser makes its own
+network connections, so the public-network proxy covers only those resource
+requests; page URLs with a literal private address are still refused.
+
+The result and `capture.json` say `"session": "attached"`, and the published row's
+`source_column` is `attached_session`. Such a copy can contain your account name
+or other personalized content. A sign-in page is reported as `login_required`.
+`browser_unavailable` means nothing answered on the port; a page in that browser
+waiting on a JavaScript dialog also blocks attaching until it is answered.
+Only this command attaches. The watcher and backfill always use a fresh browser.
 
 ## Configuration
 
@@ -208,7 +243,7 @@ coverage totals. Cap errors include a retry delay bounded to one hour.
 
 Only public HTTP(S) destinations are allowed. The local capture proxy resolves
 and pins each connection to a public IP, including redirects and resources.
-The browser receives neither hub credentials nor a reused login profile.
+The browser receives no hub credentials, and a reused login profile only with `--attach`.
 Captures are bounded by elapsed time, transfer bytes and image dimensions.
 Recognized CAPTCHA/login walls, partial HTTP responses and exceeded limits are
 failures. Missing archive resources fail by default or produce explicitly marked
@@ -252,8 +287,7 @@ captures separately from complete successes and failures.
 
 `browser_headless` defaults to true. In a graphical desktop session, set it to
 false to capture with a fresh windowed browser. Both modes use the same capture
-deadline, public-network proxy and credential isolation. Neither attaches to an
-existing browser profile; login/CAPTCHA pages remain failures. For a single
+deadline, public-network proxy and credential isolation. Login/CAPTCHA pages remain failures. For a single
 capture, set `PAGE_ARCHIVER_BROWSER_HEADLESS=false` in that command's environment.
 
 When a OneTrust consent dialog is present, capture uses its documented

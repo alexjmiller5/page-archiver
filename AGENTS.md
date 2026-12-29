@@ -8,7 +8,7 @@ Source selectors and personal URLs are runtime state, never repository content.
 Use uv through just; the environment lives outside an iCloud checkout.
 `just test`, `just check`, `just fmt`, `just run --help`, `just build`.
 Write behavior tests before implementation. Run capture fixtures with a fresh
-browser; never attach to a user's logged-in browser or forward hub credentials.
+browser; never attach tests to a user's logged-in browser or forward hub credentials.
 Do not classify blocked/login/partial pages as complete successful captures.
 Opt-in readable partial captures retain both verified artifacts with a distinct
 partial status and safe missing-resource/unfinished-section count warning.
@@ -27,7 +27,10 @@ Soma is an approved shared service, accessed only through its supported row,
 subscription and file APIs with an independently revocable consumer credential.
 It owns retained captures and metadata. Removal of this consumer preserves retained
 archives. No backing storage bindings, platform tokens or another app's credentials.
-A browser profile never receives hub auth or stored user cookies.
+A browser never receives hub auth. The app never stores user cookies.
+Only the manual `capture --attach` command reuses a signed-in browser; the watcher
+and backfill never do. It works in its own window and changes nothing else there.
+Manual captures publish with the sentinels documented in docs/hub-setup.md.
 `adopt-config` checks the already bound local queue and the hub's read-only
 configuration surfaces, then publishes a private fallback for non-secret settings.
 The original secure credential supplier and managed configuration keep their priority.

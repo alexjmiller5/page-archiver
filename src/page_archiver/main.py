@@ -11,6 +11,7 @@ from pathlib import Path
 
 from page_archiver.backfill import backfill, recapture
 from page_archiver.client import HubClient, HubError
+from page_archiver.publication import publish_manual
 from page_archiver.retrieval import retrieve
 from page_archiver.runner import Runner, retry_hub
 from page_archiver.capture import capture
@@ -23,6 +24,13 @@ def positive(value):
     number = int(value)
     if not 1 <= number <= 10000:
         raise argparse.ArgumentTypeError("must be between 1 and 10000")
+    return number
+
+
+def port(value):
+    number = int(value)
+    if not 1 <= number <= 65535:
+        raise argparse.ArgumentTypeError("must be between 1 and 65535")
     return number
 
 
@@ -53,10 +61,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Fail if any table exceeds this scan budget",
     )
     capture_parser = commands.add_parser(
-        "capture", help="Capture one public page into a new directory"
+        "capture", help="Capture one page into the archive, or into a new local directory"
     )
     capture_parser.add_argument("url")
-    capture_parser.add_argument("--output", type=Path, required=True)
+    capture_parser.add_argument(
+        "--output", type=Path, help="Save here only, without contacting the hub"
+    )
+    capture_parser.add_argument(
+        "--attach",
+        type=port,
+        metavar="PORT",
+        help="Use the signed-in browser listening on this local debugging port",
+    )
     commands.add_parser("watch", help="Run outbound intake and one capture worker")
     commands.add_parser("run-once", help="Accept available events and process one queued capture")
     commands.add_parser("backfill", help="Queue current URLs from subscription-selected columns")
@@ -100,9 +116,14 @@ def main(argv: list[str] | None = None) -> int:
 def execute(args) -> int:
     settings = Settings()
     if args.command == "capture":
-        result = asyncio.run(capture(args.url, args.output.absolute(), settings))
-        print(result.model_dump_json())
-        return 0 if result.status == "succeeded" else 1
+        if args.output is None:
+            result = asyncio.run(hub_command(args, settings))
+        else:
+            result = asyncio.run(
+                capture(args.url, args.output.absolute(), settings, attach=args.attach)
+            ).model_dump()
+        print(json.dumps(result))
+        return 0 if result["status"] == "succeeded" else 1
     if args.command == "status":
         with Store(settings.state_dir) as store:
             print(json.dumps(store.status()))
@@ -133,6 +154,9 @@ async def hub_command(args, settings):
             if args.command == "coverage":
                 return await coverage(hub, settings, max_pages=args.max_pages)
             return await list_captures(hub, settings, args)
+        if args.command == "capture":
+            await hub.session()
+            return await publish_manual(hub, settings, args.url, args.attach)
         if args.command == "retrieve":
             await hub.session()
             return await retrieve(hub, settings, args.attempt_id, args.output.absolute())

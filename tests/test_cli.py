@@ -22,7 +22,7 @@ def test_status_uses_configured_state_and_never_reads_credentials(monkeypatch, t
 def test_capture_cli_emits_manifest_and_failure_exit_code(monkeypatch, tmp_path, capsys):
     from page_archiver.capture import Outcome
 
-    async def capture(url, destination, settings):
+    async def capture(url, destination, settings, attach=None):
         assert url == "https://example.com/"
         assert destination == tmp_path / "result"
         return Outcome(status="blocked")
@@ -226,3 +226,30 @@ def test_move_hub_rebinds_after_the_subscription_answers_at_the_new_url(
             configured.capture_table,
             configured.artifact_prefix,
         )
+
+
+def test_capture_without_output_registers_in_the_hub(monkeypatch, tmp_path, capsys):
+    calls = []
+
+    class Hub:
+        def __init__(self, settings):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def session(self):
+            calls.append("session")
+
+    async def publish(hub, settings, url, attach):
+        calls.append((url, attach))
+        return {"status": "succeeded", "id": "attempt-1"}
+
+    monkeypatch.setattr("page_archiver.main.HubClient", Hub)
+    monkeypatch.setattr("page_archiver.main.publish_manual", publish)
+    assert main(["capture", "https://example.com/", "--attach", "9222"]) == 0
+    assert calls == ["session", ("https://example.com/", 9222)]
+    assert json.loads(capsys.readouterr().out)["id"] == "attempt-1"

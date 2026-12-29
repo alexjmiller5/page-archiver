@@ -11,6 +11,8 @@ async def retrieve(hub, settings, attempt_id: str, output: Path) -> dict:
     columns = [
         "id",
         "status",
+        "source_table",
+        "source_column",
         "source_url",
         "captured_at",
         "failure_code",

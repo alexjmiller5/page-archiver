@@ -66,6 +66,19 @@ capture gets a new attempt ID. Transient capture failures have at most three
 automatic attempts. Explicit `retry` creates a new observation of the current
 source row, with its current revision.
 
+A manual `page-archiver capture` has no source row or subscription. Its row keeps
+the same shape, statuses and artifact rules, with these sentinels:
+
+| Field | Manual value |
+| --- | --- |
+| `source_table`, `subscription_id` | `manual` |
+| `event_id`, `source_row_id` | The row's own `capture_id` |
+| `source_column` | `fresh_browser`, or `attached_session` for a signed-in browser whose copy may be personalized |
+| `observed_source_revision` | `{}` |
+
+Only retained manual captures are published. Coverage ignores them, because it
+reports on current subscription sources.
+
 Artifact keys are `<prefix><capture-id>/<attempt-id>/page.html` and `page.png`.
 PUT sends `If-None-Match: *`, MIME, byte count and `X-Content-SHA256`.
 A 412 is reconciled through HEAD. Both remote objects must match MIME, bytes and

@@ -1,4 +1,4 @@
-"""Bounded capture in a fresh browser, followed by atomic artifact publication."""
+"""Bounded capture in a fresh or attached browser, then atomic artifact publication."""
 
 import asyncio
 import base64
@@ -10,10 +10,15 @@ import re
 import shutil
 import struct
 import tempfile
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from typing import Literal
 from importlib.metadata import version
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from playwright.async_api import Error as BrowserError
@@ -38,6 +43,8 @@ class Artifact(BaseModel):
 
 class Outcome(BaseModel):
     status: str
+    # "attached" came from a signed-in browser and may be personalized.
+    session: Literal["fresh", "attached"] = "fresh"
     captured_at: str | None = None
     final_url: str | None = None
     title: str | None = None
@@ -298,8 +305,120 @@ async def serialize(page, script: str, resource, incomplete_regions: int = 0) ->
         await session.detach()
 
 
-async def _render(url: str, settings: Settings) -> Rendered:
-    executable = browser_executable(settings)
+async def route_request(route):
+    try:
+        validate_url(route.request.url)
+    except ValueError:
+        await route.abort("blockedbyclient")
+    else:
+        await route.continue_()
+
+
+@asynccontextmanager
+async def fresh_page(driver, settings: Settings, proxy_url: str):
+    # Chromium never inherits the daemon's credential environment.
+    browser_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        in {
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "FONTCONFIG_FILE",
+            "FONTCONFIG_PATH",
+            "LANG",
+            "LC_ALL",
+        }
+    }
+    browser = await driver.chromium.launch(
+        executable_path=browser_executable(settings),
+        headless=settings.browser_headless,
+        chromium_sandbox=True,
+        proxy={"server": proxy_url, "bypass": "<-loopback>"},
+        env=browser_env,
+        args=[
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-features=WebTransport",
+            "--disable-background-networking",
+        ],
+    )
+    try:
+        context = await browser.new_context(
+            viewport={"width": 1440, "height": 1000},
+            device_scale_factor=1,
+            service_workers="block",
+            accept_downloads=False,
+        )
+        # Every navigation, redirect and resource remains behind the proxy;
+        # URL validation also rejects embedded HTTP credentials.
+        await context.route("**/*", route_request)
+        yield await context.new_page()
+    finally:
+        await browser.close()
+
+
+@asynccontextmanager
+async def attached_page(driver, port: int):
+    """Open one page of our own in a running browser and leave its other pages alone."""
+    try:
+        browser = await driver.chromium.connect_over_cdp(
+            f"http://127.0.0.1:{port}", no_defaults=True, timeout=15000
+        )
+    except BrowserError:
+        raise CaptureFailure("browser_unavailable") from None
+    page = None
+    try:
+        context = browser.contexts[0]
+
+        # Without a listener the driver dismisses every page's dialogs, including
+        # a confirmation someone else is answering in this browser.
+        async def answer_own_dialog(dialog):
+            if page is not None and dialog.page == page:
+                await dialog.dismiss()
+
+        context.on("dialog", answer_own_dialog)
+        # A separate background window never hides another page. The marker
+        # identifies our page when someone else opens one at the same moment.
+        marker = f"about:blank#{uuid4()}"
+        control = await browser.new_browser_cdp_session()
+        async with context.expect_page(lambda opened: opened.url == marker) as opened:
+            await control.send(
+                "Target.createTarget", {"url": marker, "newWindow": True, "background": True}
+            )
+        page = await opened.value
+        view = await context.new_cdp_session(page)
+        await view.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        await view.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
+        )
+        await page.route("**/*", route_request)
+        yield page
+    finally:
+        try:
+            if page is not None:
+                await page.close()
+        finally:
+            # Disconnects only; a browser we did not launch keeps running.
+            await browser.close()
+
+
+async def session_cookies(page, target: str) -> str:
+    """Cookies the attached browser would send for this resource, held only in memory."""
+    host = "." + (urlsplit(page.url).hostname or "")
+    return "; ".join(
+        f"{cookie['name']}={cookie['value']}"
+        for cookie in await page.context.cookies(target)
+        if cookie["sameSite"] == "None" or host.endswith("." + cookie["domain"].lstrip("."))
+    )
+
+
+async def _render(url: str, settings: Settings, attach: int | None = None) -> Rendered:
     asset = Path(__file__).parent / "assets/capture.js"
     if not asset.is_file():
         raise CaptureFailure("asset_unavailable")
@@ -308,60 +427,20 @@ async def _render(url: str, settings: Settings) -> Rendered:
     semaphore = asyncio.Semaphore(6)
     async with CaptureProxy() as proxy, async_playwright() as driver:
         proxy_url = f"http://127.0.0.1:{proxy.port}"
-        # Chromium never inherits the daemon's credential environment.
-        browser_env = {
-            key: value
-            for key, value in os.environ.items()
-            if key
-            in {
-                "PATH",
-                "HOME",
-                "TMPDIR",
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XDG_RUNTIME_DIR",
-                "FONTCONFIG_FILE",
-                "FONTCONFIG_PATH",
-                "LANG",
-                "LC_ALL",
-            }
-        }
-        browser = await driver.chromium.launch(
-            executable_path=executable,
-            headless=settings.browser_headless,
-            chromium_sandbox=True,
-            proxy={"server": proxy_url, "bypass": "<-loopback>"},
-            env=browser_env,
-            args=[
-                "--disable-quic",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--disable-features=WebTransport",
-                "--disable-background-networking",
-            ],
-        )
-        try:
-            context = await browser.new_context(
-                viewport={"width": 1440, "height": 1000},
-                device_scale_factor=1,
-                service_workers="block",
-                accept_downloads=False,
+        async with (
+            fresh_page(driver, settings, proxy_url)
+            if attach is None
+            else attached_page(driver, attach)
+        ) as page:
+            context = page.context
+            user_agent = (
+                f"PageArchiver/{version('page-archiver')} (+https://github.com/alexjmiller5/page-archiver)"
+                if attach is None
+                # Sites can bind a signed-in session to the browser that holds it.
+                else await page.evaluate("navigator.userAgent")
             )
-
-            # Every navigation, redirect and resource remains behind the proxy;
-            # URL validation also rejects embedded HTTP credentials.
-            async def route_request(route):
-                try:
-                    validate_url(route.request.url)
-                except ValueError:
-                    await route.abort("blockedbyclient")
-                else:
-                    await route.continue_()
-
-            await context.route("**/*", route_request)
             async with httpx.AsyncClient(
-                headers={
-                    "User-Agent": f"PageArchiver/{version('page-archiver')} (+https://github.com/alexjmiller5/page-archiver)"
-                },
+                headers={"User-Agent": user_agent},
                 proxy=proxy_url,
                 trust_env=False,
                 timeout=10,
@@ -373,7 +452,14 @@ async def _render(url: str, settings: Settings) -> Rendered:
                     nonlocal missing, fetched
                     try:
                         validate_url(target)
-                        async with semaphore, client.stream("GET", target) as response:
+                        cookies = await session_cookies(page, target) if attach else ""
+                        async with (
+                            semaphore,
+                            # httpx drops this header on redirects.
+                            client.stream(
+                                "GET", target, headers={"Cookie": cookies} if cookies else None
+                            ) as response,
+                        ):
                             response.raise_for_status()
                             if response.status_code == 206:
                                 raise CaptureFailure("partial")
@@ -398,7 +484,6 @@ async def _render(url: str, settings: Settings) -> Rendered:
                         missing += 1
                         raise RuntimeError("resource_unavailable") from None
 
-                page = await context.new_page()
                 content_failures = []
                 pending_content = set()
 
@@ -439,7 +524,9 @@ async def _render(url: str, settings: Settings) -> Rendered:
                     # A stalled asset must not hide an otherwise readable page.
                     # Serialization and live-image checks report missing assets.
                     pass
-                await dismiss_optional_dialogs(page)
+                # Consent and signup choices would persist in an attached profile.
+                if attach is None:
+                    await dismiss_optional_dialogs(page)
                 try:
                     # Locator reads avoid a page-side eval on later polling ticks,
                     # which strict Trusted Types policies reject.
@@ -476,7 +563,8 @@ async def _render(url: str, settings: Settings) -> Rendered:
                         ):
                             raise
                         await asyncio.sleep(0.1)
-                await dismiss_optional_dialogs(page)
+                if attach is None:
+                    await dismiss_optional_dialogs(page)
                 pending_regions = await unfinished_sections(page)
                 incomplete_regions = len(pending_regions)
                 if incomplete_regions and not settings.retain_partial:
@@ -486,14 +574,14 @@ async def _render(url: str, settings: Settings) -> Rendered:
                 )
                 # Deferred-content loading can reveal a late opt-out dialog.
                 # Retry serialization once after a supported dismissal.
-                if await dismiss_optional_dialogs(page):
+                if attach is None and await dismiss_optional_dialogs(page):
                     missing = 0
                     html, unloaded_images = await serialize(
                         page, asset.read_text(), resource, incomplete_regions
                     )
                 missing += unloaded_images
                 # Match Playwright's disabled-animation screenshots. This
-                # fresh page is closed after capture, so no restoration is
+                # page is ours and closes after capture, so no restoration is
                 # needed. Include animations inside open shadow roots.
                 await page.evaluate("""async () => {
                     const visit = root => {
@@ -570,21 +658,22 @@ async def _render(url: str, settings: Settings) -> Rendered:
                 return Rendered(
                     html, png, page.url, title, missing, len(content_failures), incomplete_regions
                 )
-        finally:
-            await browser.close()
 
 
-async def capture(url: str, destination: Path, settings: Settings) -> Outcome:
+async def capture(
+    url: str, destination: Path, settings: Settings, attach: int | None = None
+) -> Outcome:
+    outcome = partial(Outcome, session="fresh" if attach is None else "attached")
     destination = Path(destination)
     if destination.exists():
-        return Outcome(status="destination_exists")
+        return outcome(status="destination_exists")
     try:
         validate_url(url)
     except ValueError:
-        return Outcome(status="invalid_url")
+        return outcome(status="invalid_url")
     try:
         async with asyncio.timeout(settings.capture_timeout):
-            rendered = await _render(url, settings)
+            rendered = await _render(url, settings, attach)
         if not rendered.html or not rendered.html.strip():
             raise CaptureFailure("empty")
         incomplete = rendered.missing_resources or rendered.incomplete_regions
@@ -602,7 +691,7 @@ async def capture(url: str, destination: Path, settings: Settings) -> Outcome:
         width, height = struct.unpack(">II", rendered.png[16:24])
         if width * height > settings.max_screenshot_pixels:
             raise CaptureFailure("too_large")
-        result = Outcome(
+        result = outcome(
             status="partial" if incomplete else "succeeded",
             missing_resources=rendered.missing_resources,
             incomplete_regions=rendered.incomplete_regions,
@@ -644,10 +733,10 @@ async def capture(url: str, destination: Path, settings: Settings) -> Outcome:
             staging.rename(destination)
         return result
     except CaptureFailure as error:
-        return Outcome(status=str(error))
+        return outcome(status=str(error))
     except (TimeoutError, BrowserTimeout):
-        return Outcome(status="timeout")
+        return outcome(status="timeout")
     except BrowserError:
-        return Outcome(status="browser_error")
+        return outcome(status="browser_error")
     except OSError:
-        return Outcome(status="storage_error")
+        return outcome(status="storage_error")
