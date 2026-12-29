@@ -60,6 +60,14 @@ or other personalized content. A sign-in page is reported as `login_required`.
 waiting on a JavaScript dialog also blocks attaching until it is answered.
 Only this command attaches. The watcher and backfill always use a fresh browser.
 
+### Pages that are not retained
+
+A capture waits up to 15 seconds for the page's main content. If its `main`
+landmark still has no text or media, the result is `partial` with no artifacts;
+run it again later. A short page titled "Page Not Found", "404" or similar is
+`not_found`, even when the site answers 200. These checks are heuristic: a page
+without a `main` landmark, or an error page with an ordinary title, can still pass.
+
 ## Configuration
 
 Settings load from `$XDG_CONFIG_HOME/page-archiver/config.json` (default

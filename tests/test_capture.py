@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from page_archiver.capture import CaptureFailure, Rendered, capture
+from page_archiver.capture import CaptureFailure, Rendered, capture, classify_page
 from page_archiver.config import Settings
 
 
@@ -76,3 +76,39 @@ def test_invalid_url_is_rejected_without_launching_browser(tmp_path, monkeypatch
     monkeypatch.setattr("page_archiver.capture._render", unexpected)
     result = asyncio.run(capture("http://127.0.0.1/", tmp_path / "capture", Settings()))
     assert result.status == "invalid_url"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Page Not Found",
+        "404",
+        "Error 404",
+        "404 - Not Found",
+        "404 | Shop",
+        "Shop - 404 Error",
+        "Page not found \u2013 Blog",
+        "This page could not be found.",
+        "Sorry, this page can\u2019t be found",
+        "Not Found",
+    ],
+)
+def test_not_found_titles_on_short_pages(title):
+    with pytest.raises(CaptureFailure, match="^not_found$"):
+        classify_page(title, "Nothing here. Try the search.", False)
+
+
+@pytest.mark.parametrize(
+    "title", ["404 Media", "Room 404 floor plan", "Lost and found", "Species not found in Europe"]
+)
+def test_titles_that_only_resemble_not_found_pages(title):
+    classify_page(title, "An ordinary short page.", False)
+
+
+def test_long_article_about_not_found_pages_is_content():
+    classify_page("How to design a Page Not Found page", "Useful advice. " * 300, False)
+
+
+def test_human_check_title_is_a_bot_wall():
+    with pytest.raises(CaptureFailure, match="^blocked$"):
+        classify_page("Site - Prove your humanity", "Complete the challenge below.", False)

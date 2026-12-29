@@ -22,6 +22,7 @@ FAILURES = {
     "asset_unavailable",
     "too_large",
     "http_error",
+    "not_found",
     "blocked_destination",
     "unsupported_content",
     "invalid_url",

@@ -460,6 +460,74 @@ def test_waits_for_loading_screen_to_become_content(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+SITE_FRAME = """<!doctype html><title>{title}</title><header><nav>Tree Search</nav></header>
+    <main id="content">{main}</main><footer><p>{footer}</p></footer>"""
+SKELETON = '<div style="height:20px;background:#eee"></div><svg width="20" height="20"></svg><span>|</span>'
+
+
+@pytest.mark.parametrize(
+    "main", [SKELETON, "<p>Loading...</p>" + SKELETON, "<nav>Records Images</nav>" + SKELETON]
+)
+def test_page_whose_main_content_never_arrives_is_not_retained(tmp_path, monkeypatch, main):
+    async def scenario():
+        page = SITE_FRAME.format(title="Records", main=main, footer="Site footer text. " * 40)
+        async with fixture_server(monkeypatch, page) as (url, _):
+            result = await capture(url, tmp_path / "result", Settings(browser_executable=CHROME))
+        assert result.status == "partial"
+        assert not (tmp_path / "result").exists()
+
+    asyncio.run(scenario())
+
+
+def test_waits_for_main_content_behind_a_loading_shell(tmp_path, monkeypatch):
+    async def scenario():
+        page = (
+            SITE_FRAME.format(title="Records", main=SKELETON, footer="Site footer text. " * 40)
+            + "<script>setTimeout(() => { document.title = 'One record';"
+            "content.innerHTML = '<h1>Record of a baptism</h1>' }, 7000)</script>"
+        )
+        async with fixture_server(monkeypatch, page) as (url, _):
+            result = await capture(url, tmp_path / "result", Settings(browser_executable=CHROME))
+        assert result.status == "succeeded" and result.title == "One record"
+        assert "Record of a baptism" in Path(result.html.path).read_text()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        '<img src="/image.svg">',
+        "<p>7</p>",
+        '<x-app></x-app><script>document.querySelector("x-app").attachShadow({mode: "open"})'
+        '.innerHTML = "<p>Component content</p>"</script>',
+    ],
+)
+def test_sparse_main_content_is_complete(tmp_path, monkeypatch, main):
+    async def scenario():
+        page = SITE_FRAME.format(title="Gallery", main=main, footer="Footer")
+        async with fixture_server(monkeypatch, page) as (url, _):
+            result = await capture(url, tmp_path / "result", Settings(browser_executable=CHROME))
+        assert result.status == "succeeded", result
+
+    asyncio.run(scenario())
+
+
+def test_not_found_page_answering_200_is_not_retained(tmp_path, monkeypatch):
+    async def scenario():
+        page = SITE_FRAME.format(
+            title="Page Not Found",
+            main="<p>We can't seem to find the page you're looking for.</p>",
+            footer="Footer",
+        )
+        async with fixture_server(monkeypatch, page) as (url, _):
+            result = await capture(url, tmp_path / "result", Settings(browser_executable=CHROME))
+        assert result.status == "not_found"
+        assert not (tmp_path / "result").exists()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("title", ["Design Inspiration", "Blog Index"])
 def test_public_titles_containing_login_substrings_capture(tmp_path, monkeypatch, title):
     async def scenario():

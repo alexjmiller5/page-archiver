@@ -51,6 +51,32 @@ def test_download_checks_actual_bytes_and_does_not_follow_redirects(tmp_path):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("content", [b"archived data", b"changed bytes"])
+def test_download_without_a_served_checksum_still_verifies_the_bytes(tmp_path, content):
+    data = b"archived data"
+    expected = {"mime": "text/html", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    path = tmp_path / "page.html"
+
+    async def check():
+        async with HubClient(
+            settings(hub_token="fixture-secret"),
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    200, headers={"Content-Type": "text/html"}, content=content
+                )
+            ),
+        ) as hub:
+            await hub.download("captures/a/page.html", path, expected)
+
+    if content == data:
+        asyncio.run(check())
+        assert path.read_bytes() == data
+    else:
+        with pytest.raises(HubError, match="artifact_conflict"):
+            asyncio.run(check())
+        assert not path.exists()
+
+
 def test_retrieve_requires_complete_success_and_removes_partial_downloads(tmp_path):
     class Hub:
         async def rows(self, table, columns, *, where):

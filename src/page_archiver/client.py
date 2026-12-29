@@ -345,7 +345,9 @@ class HubClient:
                     raise HubError("artifact_unavailable", fatal=True)
                 if (
                     response.headers.get("Content-Type") != expected["mime"]
-                    or response.headers.get("X-Content-SHA256") != expected["sha256"]
+                    # Older files carry no stored checksum; the received bytes are hashed below.
+                    or response.headers.get("X-Content-SHA256", expected["sha256"])
+                    != expected["sha256"]
                     or (
                         response.headers.get("Content-Length") is not None
                         and response.headers["Content-Length"] != str(expected["bytes"])

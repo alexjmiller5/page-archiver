@@ -30,6 +30,17 @@ from page_archiver.config import Settings
 from page_archiver.network import CaptureProxy, validate_url
 
 
+# A bare "404" counts only as a whole title segment: "404 Media" is a publication.
+NOT_FOUND_TITLE = re.compile(
+    r"\bpage (?:(?:was|is|could) )?not (?:be )?found\b"
+    r"|\bpage (?:can|could)(?:not|['\u2019]t|n['\u2019]t) be found\b"
+    r"|(?:^|[|:\u2013\u2014-])\s*(?:error\s+)?404(?:\s+error)?\s*(?:$|[|:\u2013\u2014-])"
+    r"|\b404\W+(?:page )?not found\b"
+    r"|^\W*not found\W*$",
+    re.I,
+)
+
+
 class CaptureFailure(Exception):
     """A stable public failure code, never an upstream exception message."""
 
@@ -120,6 +131,43 @@ def browser_executable(settings: Settings) -> str:
     raise CaptureFailure("browser_unavailable")
 
 
+async def main_content_missing(page) -> bool:
+    """Whether the page's main landmark is still a skeleton with nothing to read or see."""
+    return await page.evaluate(r"""() => {
+        const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+        const mains = [...document.querySelectorAll('main,[role="main"]')].filter(visible);
+        // Without the landmark, sparse content cannot be told from site navigation.
+        if (!mains.length) return false;
+        let text = '';
+        const media = root => {
+            for (const node of root.childNodes) {
+                if (node.nodeType === Node.TEXT_NODE) {
+                    const parent = node.parentElement || node.getRootNode().host;
+                    if (visible(parent)) text += ' ' + node.textContent;
+                } else if (node.nodeType === Node.ELEMENT_NODE &&
+                        !node.matches('nav,[role="navigation"],script,style,noscript,template')) {
+                    if (node.matches('img,canvas,video,iframe,object,embed') && visible(node)) return true;
+                    if (media(node) || (node.shadowRoot && media(node.shadowRoot))) return true;
+                }
+            }
+            return false;
+        };
+        if (mains.some(media)) return false;
+        return !/[\p{L}\p{N}]/u.test(text.replace(/\b(?:loading|please wait)\b/gi, ''));
+    }""")
+
+
+async def check_page(page, regions: list) -> None:
+    classify_page(
+        await page.title(),
+        await page.locator("body").inner_text(),
+        await page.locator("input[type=password]:visible").count() > 0,
+        secondary_loading=bool(regions),
+    )
+    if await main_content_missing(page):
+        raise CaptureFailure("partial")
+
+
 def classify_page(
     title: str, text: str, password: bool, *, secondary_loading: bool = False
 ) -> None:
@@ -134,7 +182,7 @@ def classify_page(
     ):
         raise CaptureFailure("partial")
     if len(text) < 3000 and re.search(
-        r"captcha|robot check|access denied|just a moment|verify you are human|security check",
+        r"captcha|robot check|access denied|just a moment|verify you are human|prove your humanity|security check",
         title,
         re.I,
     ):
@@ -153,6 +201,9 @@ def classify_page(
         )
     ):
         raise CaptureFailure("login_required")
+    # Some sites answer 200 for a page that does not exist.
+    if len(text) < 3000 and NOT_FOUND_TITLE.search(title):
+        raise CaptureFailure("not_found")
     if not text.strip():
         raise CaptureFailure("empty")
 
@@ -546,15 +597,8 @@ async def _render(url: str, settings: Settings, attach: int | None = None) -> Re
                     await unfinished_sections(page)
                 readiness_deadline = asyncio.get_running_loop().time() + 15
                 while True:
-                    title = await page.title()
                     try:
-                        pending_regions = await unfinished_sections(page)
-                        classify_page(
-                            title,
-                            await page.locator("body").inner_text(),
-                            await page.locator("input[type=password]:visible").count() > 0,
-                            secondary_loading=bool(pending_regions),
-                        )
+                        await check_page(page, await unfinished_sections(page))
                         break
                     except CaptureFailure as error:
                         if (
@@ -659,12 +703,7 @@ async def _render(url: str, settings: Settings, attach: int | None = None) -> Re
                     # Newly loading content was not represented in the saved
                     # warning. Do not publish an understated partial capture.
                     raise CaptureFailure("partial")
-                classify_page(
-                    await page.title(),
-                    await page.locator("body").inner_text(),
-                    await page.locator("input[type=password]:visible").count() > 0,
-                    secondary_loading=bool(remaining_regions),
-                )
+                await check_page(page, remaining_regions)
                 return Rendered(
                     html, png, page.url, title, missing, len(content_failures), incomplete_regions
                 )
