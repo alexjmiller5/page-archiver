@@ -565,20 +565,30 @@ async def _render(url: str, settings: Settings, attach: int | None = None) -> Re
                         await asyncio.sleep(0.1)
                 if attach is None:
                     await dismiss_optional_dialogs(page)
-                pending_regions = await unfinished_sections(page)
-                incomplete_regions = len(pending_regions)
-                if incomplete_regions and not settings.retain_partial:
-                    raise CaptureFailure("partial")
-                html, unloaded_images = await serialize(
-                    page, asset.read_text(), resource, incomplete_regions
-                )
-                # Deferred-content loading can reveal a late opt-out dialog.
-                # Retry serialization once after a supported dismissal.
-                if attach is None and await dismiss_optional_dialogs(page):
+                body = page.locator("body")
+                retry_until = asyncio.get_running_loop().time() + settings.capture_timeout / 3
+                for _ in range(3):
+                    pending_regions = await unfinished_sections(page)
+                    incomplete_regions = len(pending_regions)
+                    if incomplete_regions and not settings.retain_partial:
+                        raise CaptureFailure("partial")
                     missing = 0
+                    text = await body.inner_text()
                     html, unloaded_images = await serialize(
                         page, asset.read_text(), resource, incomplete_regions
                     )
+                    # Deferred-content loading can reveal a late opt-out dialog.
+                    if attach is None and await dismiss_optional_dialogs(page):
+                        continue
+                    # An app can show its frame before its content. Text that arrived
+                    # while serializing is in the screenshot but not in this HTML.
+                    # Pages that never settle keep their last copy.
+                    if (
+                        await body.inner_text() == text
+                        or asyncio.get_running_loop().time() > retry_until
+                    ):
+                        break
+                title = await page.title()
                 missing += unloaded_images
                 # Match Playwright's disabled-animation screenshots. This
                 # page is ours and closes after capture, so no restoration is

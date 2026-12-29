@@ -875,6 +875,39 @@ def test_dismisses_dialog_that_appears_during_serialization(tmp_path, monkeypatc
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("endless", [False, True])
+def test_content_arriving_during_serialization_is_in_both_artifacts(tmp_path, monkeypatch, endless):
+    import page_archiver.capture as module
+
+    original = module.serialize
+    calls = 0
+
+    async def late(page, *args):
+        nonlocal calls
+        calls += 1
+        result = await original(page, *args)
+        if endless or calls == 1:
+            await page.evaluate(
+                """call => { document.title = "Record " + call;
+                document.body.append("Late record " + call) }""",
+                calls,
+            )
+        return result
+
+    monkeypatch.setattr(module, "serialize", late)
+
+    async def scenario():
+        page = "<title>Site</title><h1>Site frame</h1><p>Navigation and footer</p>"
+        async with fixture_server(monkeypatch, page) as (url, _):
+            result = await capture(url, tmp_path / "result", Settings(browser_executable=CHROME))
+        assert result.status == "succeeded", result
+        assert "Late record 1" in Path(result.html.path).read_text()
+        assert calls == (3 if endless else 2)
+        assert result.title == ("Record 3" if endless else "Record 1")
+
+    asyncio.run(scenario())
+
+
 @asynccontextmanager
 async def signed_in_browser(tmp_path, url):
     """A stand-in for a person's running browser: own profile, debugging port, open tab."""
